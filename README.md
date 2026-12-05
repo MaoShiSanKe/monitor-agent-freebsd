@@ -1,109 +1,50 @@
 # monitor-agent-freebsd
 
-FreeBSD monitoring agent for the [monitor](https://github.com/monitor-probe/monitor) hub.
-A port of the official [monitor-probe/agent](https://github.com/monitor-probe/agent)
-(Linux) — the WebSocket protocol layer is carried over from it (MIT), and the
-collection layer is rewritten against the FreeBSD kernel: sysctl(3/8),
-getfsstat(2), getifaddrs(3). The agent itself runs on any FreeBSD 12+ host,
-root or not; it was built and first deployed in the most restricted setting
-there is — a serv00 FreeBSD 14 jail without root — so less constrained hosts
-just work.
+[monitor](https://github.com/monitor-probe/monitor) 的 FreeBSD agent。采集本机指标，经 WebSocket 上报 hub。
 
-## Why
+静态链接单文件，无运行时依赖，常驻内存数 MB，普通用户可运行。
 
-monitor ships Linux agents only. On FreeBSD hosts — serv00 free hosting runs
-FreeBSD 14 jails — there was nothing that speaks the hub's protocol. This fills
-that gap with the same 2087-line code philosophy: two source files, no runtime
-dependencies, one static binary.
+## 特性
 
-## Jails: what the numbers mean
+- 直接读 `sysctl(3)`、`getifaddrs(3)` 与 `getfsstat(2)`，不依赖 sysinfo
+- 磁盘用量按 `df(1)` 的 `Used` 口径统计
+- 在 jail 中，部分指标可能反映宿主机的读数
 
-serv00 accounts live in FreeBSD jails sharing the host kernel. Readings are
-**host-wide** where the kernel is shared, the same view `top` gives inside a
-jail:
+## 安装
 
-| Metric | Scope |
-|---|---|
-| CPU, load, memory | host (all tenants) |
-| TCP/UDP connection counts | whatever the jail can see (usually a small subset; the host's table is closed to jails) |
-| Network traffic counters | host, by default — see `--iface` |
-| Disk | the jail's visible mounts |
-| Process count | the jail's own |
-| Swap | usually 0 from a jail (no swap devices visible) |
-
-`--iface` restricts traffic counting to named interfaces (comma-separated,
-`-name` excludes). By default every non-virtual interface is summed, which in
-a jail is the whole host's traffic.
-
-## Build
-
-On the FreeBSD host (FreeBSD 14, any release with the base `rust` package or
-rustup):
+在 hub 的面板添加节点，将命令里的地址和 token 换成面板给出的值，在 FreeBSD 节点上执行。
 
 ```sh
-git clone <this repo>
-cd monitor-agent-freebsd
-cargo build --release
-# target/release/monitor-agent-freebsd
+fetch -qo - https://github.com/MaoShiSanKe/monitor-agent-freebsd/releases/latest/download/install.sh |
+  sh -s -- --server https://hub.example.com --token 'NODE_TOKEN'
 ```
 
-Cross-compiling from other platforms is possible but untested; native build is
-the supported path.
+脚本从 GitHub Releases 下载并校验预编译的 amd64 二进制，保存 token 并启动 agent。安装完成后在面板确认节点在线。 [发布页](https://github.com/MaoShiSanKe/monitor-agent-freebsd/releases)
 
-## Run
+普通用户安装在 `~/.local/share/monitor-agent-freebsd`，由 `daemon(8)` 托管，开机启动需自行配置。以 root 安装时使用 `rc.d`。已在 FreeBSD 14.3 amd64 的普通用户环境验证。
+
+把 `sh -s --` 后的参数换成 `--upgrade` 或 `--uninstall` 即可升级或卸载。已有手工部署时，先停用旧启动项和旧进程，再用原节点的 token 安装。
+
+## 运行
 
 ```sh
-./monitor-agent-freebsd --server https://your.hub.example --token <node token>
+chmod +x monitor-agent-freebsd-x86_64-unknown-freebsd
+./monitor-agent-freebsd-x86_64-unknown-freebsd --server https://hub.example.com --token 'NODE_TOKEN'
 ```
 
-Options: `--interval <secs>` (default 1), `--iface <list>`, `--insecure`.
-The token travels in an `Authorization: Bearer` header, never the URL.
-A baseline reading is taken one second after connecting, so the first
-report already measures real CPU and network instead of reporting zeros.
+通用参数和面板操作见上游文档。 [monitor 文档](https://monitor-document.pages.dev/)
 
-### Keep it running without root
+## 构建
 
-A jail user has no init system. crontab + daemon(8) survives host reboots
-(`daemon` lives in `/usr/sbin` on FreeBSD 14):
+在 FreeBSD amd64 上构建静态版需要 Rust stable 和本机 C 工具链。
 
 ```sh
-install -d ~/bin
-cp target/release/monitor-agent-freebsd ~/bin/
-crontab -e
-# add:
+RUSTFLAGS='-C target-feature=+crt-static' \
+  cargo build --release --locked --target x86_64-unknown-freebsd
 ```
 
-```
-@reboot /usr/sbin/daemon -r /home/you/bin/monitor-agent-freebsd --server https://your.hub.example --token <token> >> /home/you/monitor-agent.log 2>&1
-```
+产物位于 `target/x86_64-unknown-freebsd/release/monitor-agent-freebsd`。
 
-`daemon -r` restarts the agent if it exits; the reconnect backoff in the agent
-covers hub-side outages. To update a running install, rebuild, then stop the
-old process **before** copying — FreeBSD refuses to overwrite a running
-binary (`Text file busy`), and `pkill -f monitor-agent-freebsd` also matches
-the `daemon` supervisor's own command line, so the supervisor dies with it
-and nothing restarts the agent:
+## 许可
 
-```sh
-cd ~/monitor-agent-freebsd && git pull && cargo build --release
-pkill -f bin/monitor-agent
-cp target/release/monitor-agent-freebsd ~/bin/
-# the supervisor died with the pkill above; start it again the crontab way
-/usr/sbin/daemon -r /home/you/bin/monitor-agent-freebsd --server https://your.hub.example --token <token> >> /home/you/monitor-agent.log 2>&1 &
-```
-
-Alternatively, write the new binary to a temp name, swap with `mv` (rename
-is allowed on a running binary), and let the surviving supervisor restart
-the agent itself.
-
-## Protocol
-
-Identical to the official agent: one WebSocket to `/api/agent/ws`, JSON-RPC
-2.0 notifications (`hello`, `report`, `ping.result` in; `ping.tasks` out),
-fields and semantics documented in the hub source (`src/agent_ws.rs`).
-
-## License
-
-MIT. The protocol layer derives from
-[monitor-probe/agent](https://github.com/monitor-probe/agent); see the header
-of `src/main.rs`.
+MIT，协议实现保留上游署名。 [LICENSE](LICENSE) · [上游 Agent](https://github.com/monitor-probe/agent)

@@ -1,13 +1,14 @@
 //! monitor-agent-freebsd: reports one FreeBSD host to a monitor hub over
 //! WebSocket.
 //!
-//! The protocol half of this file is carried over from the official Linux
-//! agent (https://github.com/monitor-probe/agent, MIT); only the parts that
-//! touched Linux-specific startup diagnostics were removed. The collection
-//! layer it drives lives in `collect.rs` and speaks to the FreeBSD kernel.
+//! The wire protocol follows monitor-probe/agent v1.3.0
+//! (https://github.com/monitor-probe/agent, MIT). `collect.rs` supplies the
+//! FreeBSD host measurements.
 
 mod collect;
 
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 // Shares the clock `tokio::time::timeout` and `sleep` read, so deadline
@@ -18,13 +19,17 @@ use tokio::time::Instant;
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{Sink, SinkExt, StreamExt};
 use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::WebSocketStream;
 
-use collect::Collector;
+use collect::{Collector, Facts};
 
 struct Args {
     server: String,
@@ -45,10 +50,9 @@ fn usage() -> ! {
            --token <token>      Node token from the hub panel\n  \
            --interval <secs>    Report interval (default 1)\n  \
            --iface <list>       Count traffic on these interfaces alone, e.g.\n                       \
-                                em0,vtnet0. `-name` removes an interface from\n                       \
-                                what would be counted. Full names only. By\n                       \
-                                default every interface is counted, which in\n                       \
-                                a jail is the whole host's traffic.\n  \
+                                em0,vtnet0. Use `-name` to exclude an interface.\n                       \
+                                Use full names. A shared-network jail's counters\n                       \
+                                can include host traffic.\n  \
            --insecure           Allow plain ws:// to a remote hub; the token\n                       \
                                 travels in the clear. Only for a hub reached\n                       \
                                 at ip:port with no TLS in front.\n",
@@ -89,10 +93,10 @@ fn parse_args() -> Result<Args> {
 fn ws_url(server: &str, insecure: bool) -> Result<String> {
     let base = server.trim_end_matches('/');
     let scheme = if insecure { "ws" } else { "wss" };
-    let base = match base.split_once("://") {
-        Some(("https", rest)) => format!("wss://{rest}"),
-        Some(("http", rest)) => format!("ws://{rest}"),
-        Some(("wss" | "ws", _)) => base.to_owned(),
+    let (given, rest) = base.split_once("://").unwrap_or(("", base));
+    let base = match given.to_ascii_lowercase().as_str() {
+        "https" | "wss" => format!("wss://{rest}"),
+        "http" | "ws" => format!("ws://{rest}"),
         _ => format!("{scheme}://{base}"),
     };
     // RFC 3986 places userinfo before the host, so `127.0.0.1:28080@evil.example.com`
@@ -126,7 +130,7 @@ fn is_loopback(url: &str) -> bool {
         Some(v6) => v6.split(']').next().unwrap_or(""),
         None => authority.split(':').next().unwrap_or(""),
     };
-    host.parse::<std::net::IpAddr>().map_or(host == "localhost", |ip| ip.is_loopback())
+    host.parse::<IpAddr>().map_or_else(|_| host.eq_ignore_ascii_case("localhost"), |ip| ip.is_loopback())
 }
 
 #[derive(Deserialize)]
@@ -144,9 +148,46 @@ struct PingTask {
 }
 
 fn notify(method: &str, params: serde_json::Value) -> Message {
-    Message::Text(
-        serde_json::json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string().into(),
-    )
+    Message::Text(serde_json::json!({"method": method, "params": params}).to_string().into())
+}
+
+#[derive(Deserialize)]
+struct Capabilities {
+    #[serde(default)]
+    sticky: Vec<String>,
+}
+
+const STICKY_FIELDS: [&str; 5] = ["boot_id", "iface", "mem_total", "swap_total", "disk_total"];
+
+/// Only fields supported by the hub's report schema can be carried forward.
+/// The cache starts empty on each connection and on each new declaration.
+#[derive(Default)]
+struct Sticky {
+    sent: Vec<(&'static str, Option<serde_json::Value>)>,
+}
+
+impl Sticky {
+    fn new(caps: Capabilities) -> Self {
+        let sent = STICKY_FIELDS
+            .into_iter()
+            .filter(|field| caps.sticky.iter().any(|declared| declared == field))
+            .map(|field| (field, None))
+            .collect();
+        Self { sent }
+    }
+
+    fn omit_unchanged(&mut self, report: &mut serde_json::Value) {
+        let Some(fields) = report.as_object_mut() else { return };
+        for (key, previous) in &mut self.sent {
+            if let Some(value) = fields.get(*key) {
+                if previous.as_ref() == Some(value) {
+                    fields.remove(*key);
+                } else {
+                    *previous = Some(value.clone());
+                }
+            }
+        }
+    }
 }
 
 /// Writes under a deadline drawn from the remaining silence budget.
@@ -172,6 +213,22 @@ async fn send(
         .await
         .map_err(|_| anyhow!("write stalled for {}s", budget.as_secs()))?
         .context("write")
+}
+
+/// Some transport errors already display their source. Keep the useful
+/// context and print the underlying cause once.
+fn causes(error: &anyhow::Error) -> String {
+    let mut line = String::new();
+    for cause in error.chain().map(ToString::to_string) {
+        if line.ends_with(&cause) {
+            continue;
+        }
+        if !line.is_empty() {
+            line.push_str(": ");
+        }
+        line.push_str(&cause);
+    }
+    line
 }
 
 /// Remaining silence budget, measured from the last sign of life.
@@ -204,7 +261,7 @@ async fn main() -> Result<()> {
         // doubling.
         let mut connected = None;
         if let Err(e) = session(&url, &args.token, &mut collector, args.interval, &mut connected).await {
-            eprintln!("session ended: {e:#}");
+            eprintln!("session ended: {}", causes(&e));
         }
         wait = reconnect_wait(wait, connected.map_or(Duration::ZERO, |t: Instant| t.elapsed()));
         tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -268,6 +325,8 @@ const MAX_MESSAGE: usize = 64 * 1024;
 /// recovery at this constant rather than at tcp_retries2.
 const HUB_SILENCE: Duration = Duration::from_secs(90);
 
+const FACTS_RECHECK: Duration = Duration::from_secs(60);
+
 /// One connection: handshake, then report until the socket closes.
 async fn session(
     url: &str,
@@ -276,12 +335,12 @@ async fn session(
     interval: u64,
     connected: &mut Option<Instant>,
 ) -> Result<()> {
-    let mut request = url.into_client_request()?;
-    request
-        .headers_mut()
-        .insert("authorization", format!("Bearer {token}").parse().context("token is not header-safe")?);
-    let config =
-        WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
+    let request = authorized(url, token)?;
+    // Keep the usual read small. The frame decoder grows the buffer for larger task lists.
+    let config = WebSocketConfig::default()
+        .read_buffer_size(4 * 1024)
+        .max_message_size(Some(MAX_MESSAGE))
+        .max_frame_size(Some(MAX_MESSAGE));
     let uri = request.uri();
     // Brackets off an IPv6 literal, which `lookup_host` parses bare.
     let host = uri
@@ -305,69 +364,191 @@ async fn session(
     };
     let (mut ws, peer) = tokio::time::timeout(CONNECT_DEADLINE, connect)
         .await
-        .with_context(|| format!("no connection after {}s", CONNECT_DEADLINE.as_secs()))??;
+        .map_err(|_| anyhow!("no connection after {}s", CONNECT_DEADLINE.as_secs()))??;
+    let handshake = Instant::now();
+    *connected = Some(handshake);
     eprintln!("connected to {peer}");
-    *connected = Some(Instant::now());
-    // The clock starts at the handshake and the hello below draws from it like
-    // every other write, so no two writes can each claim a full HUB_SILENCE.
-    let mut last_frame = Instant::now();
+    let echo = EchoTarget { url, token, host: &host, port, v6: !peer.is_ipv6() };
+    report_session(&mut ws, collector, interval, facts, echo, handshake).await
+}
 
-    send(&mut ws, notify("hello", serde_json::to_value(facts)?), remaining(last_frame)).await?;
+async fn report_session(
+    ws: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+    collector: &mut Collector,
+    interval: u64,
+    mut facts: Facts,
+    echo: EchoTarget<'_>,
+    mut last_frame: Instant,
+) -> Result<()> {
+    let mut hello = serde_json::to_value(&facts)?;
+    hello
+        .as_object_mut()
+        .context("hello facts must be a JSON object")?
+        .extend(collector.capacities().await.map(|(key, value)| (key.to_owned(), value.into())));
+    send(ws, notify("hello", hello), remaining(last_frame)).await?;
 
     let (result_tx, mut result_rx) = mpsc::channel::<Message>(64);
     let mut ping_tasks: Vec<(PingTask, tokio::task::JoinHandle<()>)> = Vec::new();
+    let mut sticky = Sticky::default();
     // The baseline is taken a second before the first report, which then
-    // measures CPU and network over that second rather than over nothing --
-    // all a freshly started process has -- or over the outage since the
-    // previous session.
-    collector.collect();
+    // measures CPU and network over that second even after an outage.
+    collector.prime();
     let mut ticker =
         tokio::time::interval_at(Instant::now() + Duration::from_secs(1), Duration::from_secs(interval));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut recheck = tokio::time::interval_at(Instant::now() + FACTS_RECHECK, FACTS_RECHECK);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut echo_tasks = JoinSet::new();
+    echo.start(&facts, &mut echo_tasks);
 
-    let result = loop {
-        tokio::select! {
-            _ = ticker.tick() => {
-                let m = serde_json::to_value(collector.collect())?;
-                if let Err(e) = send(&mut ws, notify("report", m), remaining(last_frame)).await { break Err(e); }
-            }
-            // Rebuilt each pass from the last frame, so silence costs exactly
-            // HUB_SILENCE rather than a polling interval more. Kept separate
-            // from the report tick, which --interval can stretch to an hour.
-            _ = tokio::time::sleep(remaining(last_frame)) => {
-                break Err(anyhow!("no frame from the hub in {}s", HUB_SILENCE.as_secs()));
-            }
-            Some(msg) = result_rx.recv() => {
-                if let Err(e) = send(&mut ws, msg, remaining(last_frame)).await { break Err(e); }
-            }
-            incoming = ws.next() => {
-                // Any frame proves the path alive, including the hub's
-                // heartbeat ping -- the only one on an otherwise idle link.
-                last_frame = Instant::now();
-                match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        if let Ok(rpc) = serde_json::from_str::<Rpc>(&text) {
-                            if rpc.method == "ping.tasks" {
-                                if let Ok(tasks) = serde_json::from_value::<Vec<PingTask>>(rpc.params) {
-                                    respawn_ping_tasks(&mut ping_tasks, tasks, &result_tx);
+    let result = async {
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let mut metrics = serde_json::to_value(collector.collect().await)?;
+                    sticky.omit_unchanged(&mut metrics);
+                    send(ws, notify("report", metrics), remaining(last_frame)).await?;
+                }
+                _ = recheck.tick() => {
+                    let fresh = collector.facts();
+                    if fresh == facts {
+                        continue;
+                    }
+                    send(ws, notify("hello", serde_json::to_value(&fresh)?), remaining(last_frame)).await?;
+                    if fresh.ipv4 != facts.ipv4 || fresh.ipv6 != facts.ipv6 {
+                        // Wait only for cancellation so the old echo cannot
+                        // race the fresh addresses or the next session.
+                        echo_tasks.shutdown().await;
+                        echo.start(&fresh, &mut echo_tasks);
+                    }
+                    facts = fresh;
+                }
+                // Sleep to the frame deadline independently of the report cadence.
+                _ = tokio::time::sleep(remaining(last_frame)) => {
+                    return Err(anyhow!("no frame from the hub in {}s", HUB_SILENCE.as_secs()));
+                }
+                Some(msg) = result_rx.recv() => {
+                    send(ws, msg, remaining(last_frame)).await?;
+                }
+                incoming = ws.next() => {
+                    last_frame = Instant::now();
+                    match incoming {
+                        Some(Ok(Message::Text(text))) => {
+                            if let Ok(rpc) = serde_json::from_str::<Rpc>(&text) {
+                                match rpc.method.as_str() {
+                                    "ping.tasks" => {
+                                        if let Ok(tasks) = serde_json::from_value::<Vec<PingTask>>(rpc.params) {
+                                            respawn_ping_tasks(&mut ping_tasks, tasks, &result_tx);
+                                        }
+                                    }
+                                    "capabilities" => {
+                                        if let Ok(caps) = serde_json::from_value::<Capabilities>(rpc.params) {
+                                            sticky = Sticky::new(caps);
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
+                        Some(Ok(Message::Close(_))) => {
+                            // Flush the queued close reply before any other report can run.
+                            tokio::time::timeout(remaining(last_frame), ws.flush())
+                                .await.context("close reply stalled")?.context("close reply")?;
+                            return Ok(());
+                        }
+                        // Tungstenite queues its own pong when it reads a ping.
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => return Err(e.into()),
+                        None => return Ok(()),
                     }
-                    // Ping included: tungstenite queues the pong itself and
-                    // sends it on the next read; a manual reply would duplicate it.
-                    Some(Ok(_)) => {}
-                    Some(Err(e)) => break Err(e.into()),
-                    None => break Ok(()),
                 }
             }
         }
-    };
+    }
+    .await;
 
     for (_, handle) in ping_tasks {
         handle.abort();
     }
+    echo_tasks.shutdown().await;
     result
+}
+
+fn authorized(url: &str, token: &str) -> Result<Request> {
+    let mut request = url.into_client_request()?;
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().context("token is not header-safe")?);
+    Ok(request)
+}
+
+struct EchoTarget<'a> {
+    url: &'a str,
+    token: &'a str,
+    host: &'a str,
+    port: u16,
+    v6: bool,
+}
+
+impl EchoTarget<'_> {
+    fn start(&self, facts: &Facts, tasks: &mut JoinSet<()>) {
+        let v6 = self.v6;
+        let local = if v6 { &facts.ipv6 } else { &facts.ipv4 };
+        if local.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6() == v6 && !collect::is_public(ip)) {
+            let (url, token, host, port) =
+                (self.url.to_owned(), self.token.to_owned(), self.host.to_owned(), self.port);
+            tasks.spawn(async move { echo_exit(&url, &token, &host, port, v6).await });
+        }
+    }
+}
+
+const ECHO_DEADLINE: Duration = Duration::from_secs(15);
+const ECHO_TRIES: u32 = 3;
+const ECHO_RETRY: Duration = Duration::from_secs(30);
+
+async fn echo_exit(url: &str, token: &str, host: &str, port: u16, v6: bool) {
+    let family = if v6 { "IPv6" } else { "IPv4" };
+    let mut last_error = String::new();
+    for attempt in 1..=ECHO_TRIES {
+        let error = match tokio::time::timeout(ECHO_DEADLINE, echo_once(url, token, host, port, v6)).await {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => {
+                if let Some(WsError::Http(response)) = e.downcast_ref::<WsError>() {
+                    eprintln!("hub echo over {family} refused exit discovery: HTTP {}", response.status());
+                    return;
+                }
+                causes(&e)
+            }
+            Err(_) => format!("no answer in {}s", ECHO_DEADLINE.as_secs()),
+        };
+        if error != last_error {
+            eprintln!("hub echo over {family} failed: {error}");
+            last_error = error;
+        }
+        if attempt < ECHO_TRIES {
+            tokio::time::sleep(ECHO_RETRY).await;
+        }
+    }
+}
+
+async fn echo_once(url: &str, token: &str, host: &str, port: u16, v6: bool) -> Result<()> {
+    // The primary session can outlive the hub's DNS records. Look up the
+    // other family on every attempt, inside the echo deadline.
+    let addresses: Vec<_> = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("resolve {host}"))?
+        .filter(|addr| addr.is_ipv6() == v6)
+        .collect();
+    if addresses.is_empty() {
+        return Ok(());
+    }
+    let base = url.strip_suffix("/ws").context("server URL is not a session route")?;
+    let request = authorized(&format!("{base}/echo"), token)?;
+    let stream = connect_first(&addresses, TcpStream::connect).await.context("connect")?;
+    tokio_tungstenite::client_async_tls_with_config(request, stream, None, None)
+        .await
+        .context("handshake")?;
+    Ok(())
 }
 
 /// Opens the TCP connection to the hub, trying its addresses in turn.
@@ -379,20 +560,26 @@ async fn session(
 /// interface and travels in the hello. Every other host keeps the resolver's
 /// order.
 async fn dial(host: &str, port: u16, prefer_v4: bool) -> Result<TcpStream> {
-    let mut addrs: Vec<std::net::SocketAddr> =
+    let mut addrs: Vec<SocketAddr> =
         tokio::net::lookup_host((host, port)).await.with_context(|| format!("resolve {host}"))?.collect();
+    if addrs.is_empty() {
+        bail!("resolve {host}: no address");
+    }
     if prefer_v4 {
         addrs.sort_by_key(|a| !a.is_ipv4());
     }
-    connect_first(&addrs).await.with_context(|| format!("connect {host}"))
+    connect_first(&addrs, TcpStream::connect).await.context("connect")
 }
 
 /// The first of `addrs` to accept, each but the last given [`DIAL_FALLBACK`].
 /// Every failure is kept, so the log names which family failed and how.
-async fn connect_first(addrs: &[std::net::SocketAddr]) -> Result<TcpStream> {
+async fn connect_first<T, F>(addrs: &[SocketAddr], connect: impl Fn(SocketAddr) -> F) -> Result<T>
+where
+    F: Future<Output = std::io::Result<T>>,
+{
     let mut failures = Vec::new();
-    for (i, addr) in addrs.iter().enumerate() {
-        let attempt = TcpStream::connect(addr);
+    for (i, &addr) in addrs.iter().enumerate() {
+        let attempt = connect(addr);
         let result = if i + 1 < addrs.len() {
             tokio::time::timeout(DIAL_FALLBACK, attempt)
                 .await
@@ -546,6 +733,206 @@ async fn handshake(addresses: impl Iterator<Item = std::net::SocketAddr>) -> i32
 mod tests {
     use super::*;
 
+    async fn notification(
+        ws: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+        method: &str,
+    ) -> serde_json::Value {
+        let text = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        let message: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(message["method"], method);
+        message["params"].clone()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hello_refreshes_changed_facts_at_sixty_seconds() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (client_io, hub_io) = tokio::io::duplex(4096);
+        let mut client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let mut hub = WebSocketStream::from_raw_socket(hub_io, Role::Server, None).await;
+        let mut collector = Collector::new(collect::Ifaces::parse("").unwrap());
+        let mut facts = collector.facts();
+        let hostname = facts.hostname.clone();
+        facts.hostname.push_str("-initial");
+        let first_hostname = facts.hostname.clone();
+        let check = async {
+            let initial = notification(&mut hub, "hello").await;
+            assert_eq!(initial["hostname"], first_hostname);
+            let hello_at = Instant::now();
+            notification(&mut hub, "report").await;
+            assert_eq!(hello_at.elapsed(), Duration::from_secs(1));
+            let refresh = notification(&mut hub, "hello").await;
+            assert_eq!(hello_at.elapsed(), Duration::from_secs(60));
+            assert_eq!(refresh["hostname"], hostname);
+            for field in ["mem_total", "swap_total", "disk_total"] {
+                assert!(refresh.get(field).is_none());
+            }
+            hub.send(notify("capabilities", serde_json::json!({}))).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_secs(61), hub.next()).await.is_err());
+            hub.close(None).await.unwrap();
+            let _ = hub.next().await;
+        };
+        let echo = EchoTarget {
+            url: "ws://127.0.0.1/api/agent/ws",
+            token: "test-token",
+            host: "127.0.0.1",
+            port: 80,
+            v6: true,
+        };
+        let agent = report_session(&mut client, &mut collector, 3600, facts, echo, Instant::now());
+        tokio::time::timeout(Duration::from_secs(130), async {
+            let (result, ()) = tokio::join!(agent, check);
+            result.unwrap();
+        })
+        .await
+        .expect("facts refresh did not finish");
+    }
+
+    #[test]
+    fn notifications_carry_only_method_and_params() {
+        let text = notify("report", serde_json::json!({"cpu": 1.25})).into_text().unwrap();
+        let message: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(message, serde_json::json!({"method": "report", "params": {"cpu": 1.25}}));
+    }
+
+    #[tokio::test]
+    async fn each_connection_reports_in_full_until_the_hub_can_fill_unchanged_fields() {
+        let mut collector = Collector::new(collect::Ifaces::parse("").unwrap());
+        for with_capabilities in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = ws_url(&format!("http://{}", listener.local_addr().unwrap()), false).unwrap();
+            let hub = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                if with_capabilities {
+                    let caps = serde_json::json!({"sticky": ["iface", "iface", "cpu"]});
+                    ws.send(notify("capabilities", caps)).await.unwrap();
+                }
+                let hello = notification(&mut ws, "hello").await;
+                for field in ["mem_total", "swap_total", "disk_total"] {
+                    assert!(hello[field].is_u64(), "missing initial capacity {field}");
+                }
+                let first = notification(&mut ws, "report").await;
+                for field in ["boot_id", "iface", "mem_total", "swap_total", "disk_total", "cpu"] {
+                    assert!(first.get(field).is_some(), "missing first-report field {field}");
+                }
+                let second = notification(&mut ws, "report").await;
+                assert_eq!(second.get("iface").is_none(), with_capabilities);
+                assert!(second["cpu"].is_number());
+                assert!(second["mem_total"].is_u64());
+                ws.close(None).await.unwrap();
+                let _ = ws.next().await;
+            };
+            let mut connected = None;
+            tokio::time::timeout(Duration::from_secs(8), async {
+                let (result, ()) =
+                    tokio::join!(session(&url, "test-token", &mut collector, 1, &mut connected), hub);
+                result.unwrap();
+            })
+            .await
+            .expect("loopback exchange did not finish");
+        }
+    }
+
+    #[test]
+    fn reports_keep_live_metrics_and_resend_sticky_changes() {
+        let caps = serde_json::from_value(serde_json::json!({"sticky": [
+            "boot_id", "iface", "mem_total", "swap_total", "disk_total", "disk_total", "cpu", "load",
+            "net_rx_total"
+        ]}))
+        .unwrap();
+        let mut sticky = Sticky::new(caps);
+        let live = serde_json::json!({"cpu": 1.25, "load": [0.25, 0.5, 0.75], "net_rx_total": 9});
+        let full = serde_json::json!({
+            "boot_id": "boot", "iface": "em0", "mem_total": 1, "swap_total": 2, "disk_total": 3,
+            "cpu": 1.25, "load": [0.25, 0.5, 0.75], "net_rx_total": 9
+        });
+        let mut first = full.clone();
+        sticky.omit_unchanged(&mut first);
+        assert_eq!(first, full);
+
+        let mut same = full.clone();
+        sticky.omit_unchanged(&mut same);
+        assert_eq!(same, live);
+
+        let mut changed = full;
+        changed["boot_id"] = "next".into();
+        changed["disk_total"] = 4.into();
+        let mut delta = changed.clone();
+        sticky.omit_unchanged(&mut delta);
+        let mut expected = live.clone();
+        expected["boot_id"] = "next".into();
+        expected["disk_total"] = 4.into();
+        assert_eq!(delta, expected);
+        sticky.omit_unchanged(&mut changed);
+        assert_eq!(changed, live);
+    }
+
+    #[tokio::test]
+    async fn reports_continue_if_the_echo_route_is_missing_or_stalls() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        // Use an in-memory primary session. The alternate-family connection
+        // still exercises the resolver and a real loopback socket.
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = echo_listener.local_addr().unwrap();
+        let authority = format!("localhost:{}", addr.port());
+        let url = ws_url(&format!("http://{authority}/prefix"), false).unwrap();
+        let token = "test-token";
+        for missing_route in [true, false] {
+            let (client_io, hub_io) = tokio::io::duplex(4096);
+            let mut client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+            let mut server = WebSocketStream::from_raw_socket(hub_io, Role::Server, None).await;
+            let agent = async {
+                let mut collector = Collector::new(collect::Ifaces::parse("").unwrap());
+                let mut facts = collector.facts();
+                facts.ipv4 = "10.0.0.5".into();
+                let echo = EchoTarget { url: &url, token, host: "localhost", port: addr.port(), v6: false };
+                report_session(&mut client, &mut collector, 1, facts, echo, Instant::now()).await
+            };
+            let hub = async {
+                let hello = notification(&mut server, "hello").await;
+                assert_eq!(hello["ipv4"], "10.0.0.5");
+                let (socket, peer) = echo_listener.accept().await.unwrap();
+                assert!(peer.is_ipv4());
+                let mut socket = BufReader::new(socket);
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    assert_ne!(socket.read_line(&mut request).await.unwrap(), 0);
+                }
+                assert!(request.starts_with("GET /prefix/api/agent/echo HTTP/1.1\r\n"));
+                for (header, expected) in
+                    [("host", authority.as_str()), ("authorization", "Bearer test-token")]
+                {
+                    assert!(request
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .any(|(name, value)| name.eq_ignore_ascii_case(header) && value.trim() == expected));
+                }
+                if missing_route {
+                    socket
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
+                assert!(notification(&mut server, "report").await["cpu"].is_number());
+                server.close(None).await.unwrap();
+                let _ = server.next().await;
+                // An open echo socket must close with its primary connection,
+                // within the test budget and before the echo deadline itself.
+                assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+            };
+            tokio::time::timeout(Duration::from_secs(8), async {
+                let (result, ()) = tokio::join!(agent, hub);
+                result.unwrap();
+            })
+            .await
+            .expect("the session and its echo did not finish together");
+        }
+    }
+
     #[test]
     fn a_hub_restart_costs_a_second_while_an_unreachable_one_still_backs_off() {
         // Nothing on the other end: double to the ceiling and hold. Zero is
@@ -568,8 +955,25 @@ mod tests {
     }
 
     #[test]
+    fn transport_errors_keep_context_and_print_each_cause_once() {
+        let source = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let cause = source.to_string();
+        let error = anyhow::Error::new(WsError::Io(source)).context("write");
+        let line = causes(&error);
+        assert!(line.starts_with("write: "), "{line}");
+        assert_eq!(line.matches(&cause).count(), 1, "{line}");
+    }
+
+    #[test]
     fn ws_url_upgrades_scheme_and_refuses_plaintext_to_remote() {
         assert_eq!(ws_url("https://hub.example.com/", false).unwrap(), "wss://hub.example.com/api/agent/ws");
+        assert_eq!(
+            ws_url("Https://hub.example.com/prefix/", false).unwrap(),
+            "wss://hub.example.com/prefix/api/agent/ws"
+        );
+        assert_eq!(ws_url("wS://LOCALHOST:28080", false).unwrap(), "ws://LOCALHOST:28080/api/agent/ws");
+        assert_eq!(ws_url("WSS://hub.example.com", true).unwrap(), "wss://hub.example.com/api/agent/ws");
+        assert!(ws_url("HtTp://hub.example.com", false).is_err());
         assert_eq!(ws_url("http://127.0.0.1:28080", false).unwrap(), "ws://127.0.0.1:28080/api/agent/ws");
         // A bare host defaults to TLS rather than leaking the token.
         assert!(ws_url("hub.example.com", false).unwrap().starts_with("wss://"));
@@ -637,27 +1041,38 @@ mod tests {
         );
     }
 
-    /// A dead address gives way to the live one within the fallback. On
-    /// Linux the dead address is a listener with a full accept queue, which
-    /// drops SYNs; FreeBSD accepts the one queued connection even at backlog
-    /// zero, so an unroutable address stands in for the black hole instead.
-    /// The clock is paused, so the fallback deadline elapses as soon as
-    /// nothing else can progress.
+    /// Model a dropped SYN and a slow final address at the TCP boundary.
     #[tokio::test(start_paused = true)]
     async fn a_black_holed_address_gives_way_to_the_next_within_the_fallback() {
-        // 203.0.113.0/24 is TEST-NET-3: routed nowhere, refused by nothing on
-        // this host. The connect can only time out, which is the black-hole
-        // behaviour the fallback bounds.
-        let dead: std::net::SocketAddr = "203.0.113.10:28080".parse().unwrap();
-        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let live = live.local_addr().unwrap();
-
+        let stalled: SocketAddr = "[::1]:28080".parse().unwrap();
+        let live: SocketAddr = "127.0.0.1:28080".parse().unwrap();
+        let slow = DIAL_FALLBACK + Duration::from_secs(1);
         let started = Instant::now();
-        let stream = connect_first(&[dead, live]).await.unwrap();
-        assert_eq!(stream.peer_addr().unwrap(), live);
-        assert_eq!(started.elapsed(), DIAL_FALLBACK, "the dead address costs the fallback and no more");
-        let e = connect_first(&[dead, "127.0.0.1:1".parse().unwrap()]).await.unwrap_err().to_string();
-        assert!(e.contains("timed out") && e.contains("refused"), "each failure is named: {e}");
+        let selected = connect_first(&[stalled, live], |addr| async move {
+            if addr == stalled {
+                std::future::pending().await
+            } else {
+                tokio::time::sleep(slow).await;
+                Ok(addr)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(selected, live);
+        assert_eq!(started.elapsed(), DIAL_FALLBACK + slow);
+
+        let error = connect_first(&[stalled, live], |addr| async move {
+            if addr == stalled {
+                std::future::pending::<std::io::Result<()>>().await
+            } else {
+                Err(std::io::ErrorKind::ConnectionRefused.into())
+            }
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(&format!("{stalled}: timed out")), "{error}");
+        assert!(error.contains(&format!("{live}: connection refused")), "{error}");
     }
 
     /// Where `localhost` resolves to ::1 before 127.0.0.1, only the preference
@@ -778,14 +1193,14 @@ mod tests {
         let mut running = Vec::new();
         let task = |id, target: &str, interval| PingTask { id, target: target.into(), interval };
 
-        respawn_ping_tasks(&mut running, vec![task(1, "a:1", 60), task(2, "b:2", 60)], &tx);
+        respawn_ping_tasks(&mut running, vec![task(1, "127.0.0.1:1", 60), task(2, "127.0.0.1:2", 60)], &tx);
         assert_eq!(running.len(), 2);
         let (first, second) = (running[0].1.id(), running[1].1.id());
 
         // Task 1 unchanged, task 2 retargeted, task 3 added.
         respawn_ping_tasks(
             &mut running,
-            vec![task(1, "a:1", 60), task(2, "c:3", 60), task(3, "d:4", 60)],
+            vec![task(1, "127.0.0.1:1", 60), task(2, "127.0.0.1:3", 60), task(3, "127.0.0.1:4", 60)],
             &tx,
         );
         assert_eq!(running.len(), 3);
@@ -796,14 +1211,43 @@ mod tests {
 
         // Interval 0 must not take the probe down: tokio's interval panics on
         // a zero period, and a panicked task stops reporting silently.
-        respawn_ping_tasks(&mut running, vec![task(9, "e:5", 0)], &tx);
+        respawn_ping_tasks(&mut running, vec![task(9, "127.0.0.1:5", 0)], &tx);
         rt.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
         assert!(!running[0].1.is_finished(), "a zero interval must be clamped, not panic the probe");
 
         // One 64 KiB frame could carry some fifteen hundred of these; the
         // agent enforces its own ceiling rather than trusting the count.
-        let flood = (0..500).map(|id| task(id, "f:6", 60)).collect();
+        let flood = (0..500).map(|id| task(id, "127.0.0.1:6", 60)).collect();
         respawn_ping_tasks(&mut running, flood, &tx);
         assert_eq!(running.len(), MAX_PING_TASKS, "the hub does not choose how many probes run");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_first_sixty_four_assigned_probes_send_results() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut running = Vec::new();
+        let tasks =
+            (0..70).map(|id| PingTask { id, target: "127.0.0.1:65536".into(), interval: 60 }).collect();
+        respawn_ping_tasks(&mut running, tasks, &tx);
+
+        let ids = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut ids = Vec::new();
+            for _ in 0..64 {
+                let text = rx.recv().await.unwrap().into_text().unwrap();
+                let message: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(message["method"], "ping.result");
+                assert_eq!(message["params"]["latency_ms"], -1);
+                ids.push(message["params"]["task_id"].as_i64().unwrap());
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+            ids.sort_unstable();
+            ids
+        })
+        .await
+        .expect("a full list must produce one result per probe");
+        for (_, handle) in running {
+            handle.abort();
+        }
+        assert_eq!(ids, (0..64).collect::<Vec<_>>());
     }
 }

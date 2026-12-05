@@ -1,3 +1,6 @@
-target/
-Cargo.lock
-docs/
+/target/
+/_trash/
+/docs/
+/tests/
+/clippy.toml
+/rustfmt.toml
